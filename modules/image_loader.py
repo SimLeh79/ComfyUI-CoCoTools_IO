@@ -14,6 +14,12 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+try:
+    from ..utils.path_utils import normalize_separators
+except ImportError:
+    def normalize_separators(path):
+        return path
+
 
 class ImageLoader:
     @classmethod
@@ -48,6 +54,8 @@ class ImageLoader:
         Main function to load and process a regular image.
         Supports formats like PNG, JPG, and WebP.
         """
+        image_path = normalize_separators(image_path)
+
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Image path not found: {image_path}")
 

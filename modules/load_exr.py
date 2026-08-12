@@ -17,6 +17,12 @@ try:
 except ImportError:
     raise ImportError("EXR utilities are required but not available. Please ensure utils are properly installed.")
 
+try:
+    from ..utils.path_utils import normalize_separators
+except ImportError:
+    def normalize_separators(path):
+        return path
+
 class LoadExr:
     @classmethod
     def INPUT_TYPES(cls):
@@ -50,9 +56,13 @@ class LoadExr:
         Only reload if file actually changed or parameters changed.
         """
         try:
+            # Normalize inside the try: IS_CHANGED runs during graph validation
+            # and must never raise, or the whole prompt fails instead of the node
+            image_path = normalize_separators(image_path)
+
             if not os.path.isfile(image_path):
                 return float("NaN")  # File doesn't exist, always try to load
-            
+
             stat = os.stat(image_path)
             # Create hash from file path, modification time, size, and normalize parameter
             return f"{image_path}_{stat.st_mtime}_{stat.st_size}_{normalize}"
@@ -74,9 +84,11 @@ class LoadExr:
         - Metadata as JSON string (metadata)
         """
         
+        image_path = normalize_separators(image_path)
+
         # Check for OIIO availability
         ExrProcessor.check_oiio_availability()
-            
+
         try:
             # Validate single image path
             if not os.path.isfile(image_path):

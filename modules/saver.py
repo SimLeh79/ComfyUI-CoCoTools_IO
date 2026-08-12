@@ -40,6 +40,13 @@ except ImportError:
         @staticmethod
         def create_versioning_widgets(): return {"versioning": [["version", "INT", {"default": 1}]]}
 
+try:
+    from ..utils.path_utils import normalize_separators
+except ImportError:
+    def normalize_separators(path):
+        return path
+
+
 class SaverNode:
     """Optimized image saver node with consistent bit depth handling"""
     
@@ -276,7 +283,10 @@ class SaverNode:
                    version=1, start_frame=None, frame_step=None, prompt=None, extra_pnginfo=None, 
                    exr_compression=None, **kwargs):
         """Main save function with optimized pipeline - handles missing contextual inputs and sequence mode"""
-        
+
+        file_path = normalize_separators(file_path)
+        filename = normalize_separators(filename)
+
         # Provide format-specific defaults for missing inputs
         if bit_depth is None:
             bit_depth = "16" if file_type in ["exr", "png", "tiff"] else "8"

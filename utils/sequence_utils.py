@@ -17,6 +17,12 @@ except ImportError:
     # Use fallback function
     debug_log = lambda logger, level, simple_msg, verbose_msg=None, **kwargs: getattr(logger, level.lower())(simple_msg)
 
+try:
+    from .path_utils import normalize_separators
+except ImportError:
+    def normalize_separators(path):
+        return path
+
 
 class SequenceHandler:
     """Shared sequence handling functionality for loader and saver nodes"""
@@ -86,6 +92,10 @@ class SequenceHandler:
     @staticmethod
     def find_sequence_files(pattern_path: str) -> List[str]:
         """Find all files matching the sequence pattern"""
+        # Defensive: callers outside the nodes reach this directly, and glob
+        # rebuilds its results with os.sep whatever the pattern was spelled with
+        pattern_path = normalize_separators(pattern_path)
+
         # Convert #### pattern to glob pattern
         glob_pattern = pattern_path.replace('####', '*')
         

@@ -22,6 +22,12 @@ try:
 except ImportError as e:
     raise ImportError(f"Required utilities are not available: {str(e)}. Please ensure utils are properly installed.")
 
+try:
+    from ..utils.path_utils import normalize_separators
+except ImportError:
+    def normalize_separators(path):
+        return path
+
 
 class LoadExrSequence:
     @classmethod
@@ -74,6 +80,10 @@ class LoadExrSequence:
         Only reload if files actually changed or parameters changed.
         """
         try:
+            # Normalize inside the try: IS_CHANGED runs during graph validation
+            # and must never raise, or the whole prompt fails instead of the node
+            sequence_path = normalize_separators(sequence_path)
+
             # Validate sequence pattern first
             if not SequenceHandler.detect_sequence_pattern(sequence_path):
                 return float("NaN")  # Invalid pattern, always try
@@ -139,9 +149,11 @@ class LoadExrSequence:
         - Metadata as JSON string with sequence info (metadata)
         """
         
+        sequence_path = normalize_separators(sequence_path)
+
         # Check for OIIO availability
         ExrProcessor.check_oiio_availability()
-            
+
         try:
             # Validate sequence pattern
             if not SequenceHandler.detect_sequence_pattern(sequence_path):
