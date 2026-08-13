@@ -528,6 +528,16 @@ def _():
         filename="nopattern", file_type="exr", save_mode="sequence")
 
 
+@case("c", "saver: refused patterns raise on the write side too")
+def _():
+    target = fresh_write_dir("seq_refused")
+    for bad in ("shot_##_take_####", "bidule.%d"):
+        expect_raises(
+            ValueError, save,
+            images=torch.rand(2, 8, 8, 3), file_path=target,
+            filename=bad, file_type="exr", save_mode="sequence")
+
+
 @case("c", "saver: start_frame drives the first written frame")
 def _():
     target = fresh_write_dir("startframe")

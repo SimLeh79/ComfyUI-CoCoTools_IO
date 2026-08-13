@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 try:
     from ..utils.debug_utils import debug_log, format_tensor_info
     from ..utils.preview_utils import generate_preview_for_comfyui
-    from ..utils.sequence_utils import SequenceHandler, DynamicUIHelper
+    from ..utils.sequence_utils import SequenceHandler
 except ImportError:
     # Fallback if utils not available
     def debug_log(logger, level, simple_msg, verbose_msg=None, **kwargs):
@@ -30,15 +30,17 @@ except ImportError:
     # Fallback sequence handler
     class SequenceHandler:
         @staticmethod
-        def detect_sequence_pattern(path): return '##' in path if path else False
-        @staticmethod
-        def generate_frame_paths(pattern, start, count, step): return []
-    
-    class DynamicUIHelper:
-        @staticmethod
-        def create_save_mode_widgets(): return {"sequence": [["start_frame", "INT", {"default": 1}], ["frame_step", "INT", {"default": 1}]]}
-        @staticmethod
-        def create_versioning_widgets(): return {"versioning": [["version", "INT", {"default": 1}]]}
+        def parse_frame_pattern(name):
+            import re as _re
+            if not name:
+                return None
+            runs = list(_re.finditer(r'#{2,}', name))
+            if not runs:
+                return None
+            if len(runs) > 1:
+                raise ValueError(f"Ambiguous frame pattern in '{name}': expected exactly one")
+            run = runs[0]
+            return name[:run.start()], len(run.group(0)), name[run.end():]
 
 try:
     from ..utils.path_utils import normalize_separators, normalize_frame_pattern
@@ -52,7 +54,10 @@ except ImportError:
 
 class SaverNode:
     """Optimized image saver node with consistent bit depth handling"""
-    
+
+    # Extensions this node writes, and the only ones stripped from a filename
+    KNOWN_EXTENSIONS = {"exr", "png", "jpg", "jpeg", "webp", "tiff", "tif"}
+
     # Format specifications
     FORMAT_SPECS = {
         "exr": {"depths": [16, 32], "opencv": False},  # EXR only supports half and full float
@@ -87,10 +92,8 @@ class SaverNode:
             ]
         }
         
-        # Create sequence and versioning widgets using shared utilities
-        save_mode_widgets = DynamicUIHelper.create_save_mode_widgets()
-        versioning_widgets = DynamicUIHelper.create_versioning_widgets()
-        
+        # Only file_type drives dynamic widgets: js/saver.js reads the formats
+        # key of that input alone, so declaring one elsewhere has no effect.
         return {
             "required": {
                 "images": ("IMAGE",),
@@ -98,13 +101,34 @@ class SaverNode:
                 "filename": ("STRING", {"default": "ComfyUI"}),
                 "save_mode": (["single", "sequence"], {
                     "default": "single",
-                    "description": "Save mode: single files or sequence pattern",
-                    "formats": save_mode_widgets
+                    "tooltip": (
+                        "Sequence mode requires a frame pattern in the filename, "
+                        "written either as #### or as %04d, of any width from two "
+                        "digits up (shot.#### or shot.%04d).\n"
+                        "A filename carrying a pattern is saved as a sequence "
+                        "whichever mode is selected."
+                    ),
+                }),
+                "start_frame": ("INT", {
+                    "default": 1, "min": 0, "max": 999999,
+                    "tooltip": (
+                        "Frame number given to the first saved image in sequence "
+                        "mode: with shot.####.exr and start_frame 1001, the batch "
+                        "is written as shot.1001.exr, shot.1002.exr, and so on.\n"
+                        "Has no effect in single mode."
+                    ),
                 }),
                 "use_versioning": ("BOOLEAN", {
                     "default": False,
-                    "description": "Enable version numbering",
-                    "formats": versioning_widgets
+                    "tooltip": (
+                        "Off: an existing file with the same name is overwritten.\n"
+                        "On: existing files are never overwritten. The first render "
+                        "writes the name as typed, later renders get the first free "
+                        "_N suffix (file.exr, then file_1.exr, then file_2.exr).\n"
+                        "For sequences the suffix goes before the frame number "
+                        "(shot.0001.exr, then shot_1.0001.exr) and stays the same "
+                        "for every frame of that render."
+                    ),
                 }),
                 "file_type": (["exr", "png", "jpg", "webp", "tiff"], {"default": "png", "formats": format_widgets}),
             },
@@ -265,21 +289,56 @@ class SaverNode:
         
         tifffile.imwrite(path, data, photometric=photometric)
 
-    def get_unique_filepath(self, base_path: str) -> str:
-        """Get unique filepath with incremental counter"""
-        if not os.path.exists(base_path):
-            return base_path
-        
-        dir_name = os.path.dirname(base_path)
-        base_name = os.path.basename(base_path)
-        name, ext = os.path.splitext(base_name)
-        
+    def strip_known_extension(self, stem: str) -> str:
+        """Drop a trailing image extension so file_type always has the last word.
+
+        Only extensions this node can write are removed. A generic splitext
+        would read 'truc_01.002' as carrying a '.002' extension and save
+        'truc_01.exr' instead of 'truc_01.002.exr'.
+        """
+        base, ext = os.path.splitext(stem)
+        if ext and ext[1:].lower() in self.KNOWN_EXTENSIONS:
+            return base
+        return stem
+
+    def build_output_name(self, stem, parsed, file_type, version_suffix,
+                          index, image_count, start_frame, frame_step) -> str:
+        """Name of the file for one image of the batch.
+
+        The version suffix goes in front of the frame number, not at the end:
+        a sequence sorts by frame, so 'bidule_1.0001.exr' keeps the frames of
+        one render together while 'bidule.0001_1.exr' would scatter them.
+        """
+        if parsed is None:
+            # No pattern: index the batch so several images do not collide
+            batch_suffix = f"_{index}" if image_count > 1 else ""
+            return f"{stem}{version_suffix}{batch_suffix}.{file_type}"
+
+        prefix, width, suffix = parsed
+        if version_suffix and prefix and prefix[-1] in "._-":
+            # Keep the separator between the name and the frame number
+            prefix = prefix[:-1] + version_suffix + prefix[-1]
+        else:
+            prefix = prefix + version_suffix
+
+        frame_number = start_frame + (index * frame_step)
+        # zfill never truncates, so a frame past the declared width still fits
+        return f"{prefix}{str(frame_number).zfill(width)}{suffix}.{file_type}"
+
+    def resolve_version_suffix(self, target_dir, build_name, use_versioning) -> str:
+        """Pick the version suffix for a whole render.
+
+        Resolved once, from the first image, and then applied to every frame:
+        deciding per frame would produce bidule_1.0001, bidule_2.0002 and so on.
+        """
+        if not use_versioning:
+            return ""  # existing files are overwritten
+        if not os.path.exists(os.path.join(target_dir, build_name(""))):
+            return ""
         counter = 1
-        while True:
-            new_path = os.path.join(dir_name, f"{name}_{counter}{ext}")
-            if not os.path.exists(new_path):
-                return new_path
+        while os.path.exists(os.path.join(target_dir, build_name(f"_{counter}"))):
             counter += 1
+        return f"_{counter}"
 
     def save_images(self, images, file_path, filename, save_mode="single", file_type="png", 
                    bit_depth=None, quality=None, save_as_grayscale=None, use_versioning=False,
@@ -314,53 +373,52 @@ class SaverNode:
             bit_depth = int(bit_depth)
             file_type = file_type.lower()
             
-            # Determine if this is sequence mode and validate pattern
-            is_sequence_mode = save_mode == "sequence" or SequenceHandler.detect_sequence_pattern(filename)
-            
-            debug_log(logger, "info", f"Saving {len(images)} images in {save_mode} mode", 
-                     f"Save mode: {save_mode}, Is sequence: {is_sequence_mode}, File type: {file_type}")
-            bit_depth = self.validate_bit_depth(file_type, bit_depth)
-            
-            # Log save operation
-            debug_log(logger, "info", f"Saving {len(images)} image(s) as {file_type.upper()}", 
-                     f"Saving {len(images)} image(s) as {file_type.upper()} {bit_depth}-bit to {filename}")
-            
-            # Build base path
+            # Build the target directory
             if file_path:
                 full_path = os.path.join(self.output_dir, file_path) if not os.path.isabs(file_path) else file_path
-                os.makedirs(full_path, exist_ok=True)
-                base_path = os.path.join(full_path, filename)
             else:
-                base_path = os.path.join(self.output_dir, filename)
-            
-            # Add version string
-            version_str = f"_v{version:03d}" if use_versioning and version >= 0 else ""
-            
+                full_path = self.output_dir
+            target_dir = os.path.dirname(os.path.join(full_path, filename))
+            os.makedirs(target_dir, exist_ok=True)
+
+            # Resolve the naming scheme once for the whole batch
+            stem = self.strip_known_extension(os.path.basename(filename))
+            parsed = SequenceHandler.parse_frame_pattern(stem)
+
+            if save_mode == "sequence" and parsed is None:
+                raise ValueError(
+                    f"Sequence mode needs a frame pattern in the filename, "
+                    f"either #### or %04d (for example shot.#### or shot.%04d). "
+                    f"Got: {filename}")
+
+            is_sequence_mode = parsed is not None
+
+            debug_log(logger, "info", f"Saving {len(images)} images in {save_mode} mode",
+                     f"Save mode: {save_mode}, Is sequence: {is_sequence_mode}, File type: {file_type}")
+            bit_depth = self.validate_bit_depth(file_type, bit_depth)
+
+            # Log save operation
+            debug_log(logger, "info", f"Saving {len(images)} image(s) as {file_type.upper()}",
+                     f"Saving {len(images)} image(s) as {file_type.upper()} {bit_depth}-bit to {filename}")
+
+            def name_for(version_suffix, index=0):
+                return self.build_output_name(
+                    stem, parsed, file_type, version_suffix, index,
+                    len(images), start_frame, frame_step)
+
+            version_suffix = self.resolve_version_suffix(
+                target_dir, name_for, use_versioning)
+
             # Track saved files for preview
             saved_files = []
-            
+
             # Process each image - handle single vs sequence mode
             for i, img_tensor in enumerate(images):
                 # Prepare image (all formats start from float32 [0,1])
                 img_np = self.prepare_image(img_tensor, save_as_grayscale)
-                
-                # Build output path based on mode
-                if is_sequence_mode and SequenceHandler.detect_sequence_pattern(filename):
-                    # Sequence mode with #### pattern
-                    frame_number = start_frame + (i * frame_step)
-                    sequence_filename = filename.replace('####', f'{frame_number:04d}')
-                    out_path = f"{os.path.join(os.path.dirname(base_path), sequence_filename)}{version_str}.{file_type}"
-                elif is_sequence_mode:
-                    # Sequence mode without pattern - use frame numbers
-                    frame_number = start_frame + (i * frame_step)
-                    out_path = f"{base_path}_{frame_number:04d}{version_str}.{file_type}"
-                else:
-                    # Single mode - use index for multiple images
-                    frame_str = f"_{i}" if len(images) > 1 else ""
-                    out_path = f"{base_path}{version_str}{frame_str}.{file_type}"
-                
-                out_path = self.get_unique_filepath(out_path)
-                
+
+                out_path = os.path.join(target_dir, name_for(version_suffix, i))
+
                 # Save based on format
                 if file_type == "exr":
                     self.save_exr(img_np, out_path, bit_depth, exr_compression)
@@ -402,6 +460,10 @@ class SaverNode:
             
             return result
             
+        except ValueError:
+            # Input validation: the message already tells the user what to fix,
+            # so let it through instead of burying it in a generic save failure
+            raise
         except Exception as e:
             debug_log(logger, "error", "Save operation failed", f"Saver error: {str(e)}")
             raise RuntimeError(f"Saver error: {str(e)}") from e

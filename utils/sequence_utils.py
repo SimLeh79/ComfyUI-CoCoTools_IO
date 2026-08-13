@@ -103,28 +103,29 @@ class SequenceHandler:
         Replace frame number in filename with proper padding
         
         Args:
-            filename: Template filename with #### placeholder or existing frame number
+            filename: Template filename carrying a #### placeholder
             frame_number: The frame number to insert
-            padding_length: Number of digits to pad to (auto-detected if None)
-        
+            padding_length: Number of digits to pad to (taken from the pattern if None)
+
         Returns:
-            Filename with properly padded frame number
+            Filename with properly padded frame number, unchanged if it carries
+            no pattern.
+
+        Only the pattern of the last path component is substituted. Replacing
+        every run of digits, as this used to, rewrote the digits of folder names
+        and of the name itself: 'W:\\PROJ2024\\seqTruc01_AB-02.####.exr' became
+        'W:\\PROJ0001\\seqTruc0001_AB-0001.0001.exr'.
         """
-        # Auto-detect padding if not specified
+        head, tail = split_last_component(filename)
+        parsed = SequenceHandler.parse_frame_pattern(tail)
+        if parsed is None:
+            return filename
+
+        prefix, width, suffix = parsed
         if padding_length is None:
-            padding_length = SequenceHandler.get_padding_from_template(filename)
-        
-        # Pattern to match either #### placeholder or existing frame numbers
-        pattern = r'#+|\d+'
-        
-        # Create padded frame number
-        padded_frame = str(frame_number).zfill(padding_length)
-        
-        # Replace with padded frame number
-        def replacer(match):
-            return padded_frame
-        
-        return re.sub(pattern, replacer, filename)
+            padding_length = width
+
+        return head + prefix + str(frame_number).zfill(padding_length) + suffix
     
     @staticmethod
     def extract_frame_number_from_path(file_path: str) -> Optional[int]:
