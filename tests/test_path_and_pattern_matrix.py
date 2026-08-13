@@ -413,12 +413,23 @@ def _():
 
 @case("b", "read: a wholly rejected glob logs at error level")
 def _():
+    # Width 2 against 4-digit files: the glob prefilter still returns them
+    # (they do start with two digits) and the regex then throws them all out.
+    with LogCapture() as log:
+        found = SequenceHandler.find_sequence_files(
+            os.path.join(DIRS["base"], "seq_##.exr"))
+    assert found == [], f"0001 is not a two-digit frame, got {found}"
+    assert logging.ERROR in log.levels(), (
+        f"expected an error level record, saw {sorted(log.levels())}")
+
+
+@case("b", "read: a pattern wider than the files matches nothing, with a warning")
+def _():
     with LogCapture() as log:
         found = SequenceHandler.find_sequence_files(
             os.path.join(DIRS["base"], "seq_#####.exr"))
     assert found == [], f"a wider pattern must match nothing, got {found}"
-    assert logging.ERROR in log.levels(), (
-        f"expected an error level record, saw {sorted(log.levels())}")
+    assert log.messages(logging.WARNING), "an empty result must be announced"
 
 
 @case("b", "read: a lone # stays a literal character")

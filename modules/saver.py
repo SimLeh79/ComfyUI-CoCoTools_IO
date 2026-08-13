@@ -30,7 +30,7 @@ except ImportError:
     # Fallback sequence handler
     class SequenceHandler:
         @staticmethod
-        def detect_sequence_pattern(path): return '####' in path if path else False
+        def detect_sequence_pattern(path): return '##' in path if path else False
         @staticmethod
         def generate_frame_paths(pattern, start, count, step): return []
     
@@ -41,9 +41,12 @@ except ImportError:
         def create_versioning_widgets(): return {"versioning": [["version", "INT", {"default": 1}]]}
 
 try:
-    from ..utils.path_utils import normalize_separators
+    from ..utils.path_utils import normalize_separators, normalize_frame_pattern
 except ImportError:
     def normalize_separators(path):
+        return path
+
+    def normalize_frame_pattern(path):
         return path
 
 
@@ -285,7 +288,7 @@ class SaverNode:
         """Main save function with optimized pipeline - handles missing contextual inputs and sequence mode"""
 
         file_path = normalize_separators(file_path)
-        filename = normalize_separators(filename)
+        filename = normalize_frame_pattern(normalize_separators(filename))
 
         # Provide format-specific defaults for missing inputs
         if bit_depth is None:

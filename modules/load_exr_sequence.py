@@ -23,9 +23,12 @@ except ImportError as e:
     raise ImportError(f"Required utilities are not available: {str(e)}. Please ensure utils are properly installed.")
 
 try:
-    from ..utils.path_utils import normalize_separators
+    from ..utils.path_utils import normalize_separators, normalize_frame_pattern
 except ImportError:
     def normalize_separators(path):
+        return path
+
+    def normalize_frame_pattern(path):
         return path
 
 
@@ -36,7 +39,7 @@ class LoadExrSequence:
             "required": {
                 "sequence_path": ("STRING", {
                     "default": "path/to/sequence_####.exr",
-                    "description": "Path with #### pattern for frame numbers (e.g., render_####.exr)"
+                    "description": "Path with a frame pattern, #### or %04d (e.g., render_####.exr or render_%04d.exr)"
                 }),
                 "start_frame": ("INT", {
                     "default": 1,
@@ -81,8 +84,10 @@ class LoadExrSequence:
         """
         try:
             # Normalize inside the try: IS_CHANGED runs during graph validation
-            # and must never raise, or the whole prompt fails instead of the node
-            sequence_path = normalize_separators(sequence_path)
+            # and must never raise, or the whole prompt fails instead of the node.
+            # A refused pattern falls through to NaN here and load_sequence
+            # reports it properly, where ComfyUI can show it on the node.
+            sequence_path = normalize_frame_pattern(normalize_separators(sequence_path))
 
             # Validate sequence pattern first
             if not SequenceHandler.detect_sequence_pattern(sequence_path):
@@ -98,12 +103,11 @@ class LoadExrSequence:
             
             # Find existing sequence files
             try:
-                existing_sequence_files = SequenceHandler.find_sequence_files(sequence_path)
-                if not existing_sequence_files:
+                frame_info = SequenceHandler.find_sequence_frames(sequence_path)
+                if not frame_info:
                     return float("NaN")  # No files found, always try
-                
-                # Extract frame numbers and select frames that would be loaded
-                frame_info = SequenceHandler.extract_frame_numbers(existing_sequence_files)
+
+                # Select the frames that would actually be loaded
                 selected_frames = SequenceHandler.select_sequence_frames(
                     frame_info, start_frame, end_frame, frame_step
                 )
@@ -149,7 +153,7 @@ class LoadExrSequence:
         - Metadata as JSON string with sequence info (metadata)
         """
         
-        sequence_path = normalize_separators(sequence_path)
+        sequence_path = normalize_frame_pattern(normalize_separators(sequence_path))
 
         # Check for OIIO availability
         ExrProcessor.check_oiio_availability()
@@ -157,7 +161,9 @@ class LoadExrSequence:
         try:
             # Validate sequence pattern
             if not SequenceHandler.detect_sequence_pattern(sequence_path):
-                raise ValueError(f"Sequence path must contain #### pattern for frame numbers: {sequence_path}")
+                raise ValueError(
+                    f"Sequence path must contain a frame pattern (#### or %04d) "
+                    f"for frame numbers: {sequence_path}")
             
             # Validate and sanitize sequence parameters
             start_frame, end_frame, frame_step = SequenceHandler.validate_sequence_parameters(
@@ -168,26 +174,25 @@ class LoadExrSequence:
             debug_log(logger, "info", f"Loading EXR sequence: {frame_count} frames", 
                      f"Loading EXR sequence: {sequence_path} (start={start_frame}, end={end_frame}, step={frame_step})")
             
-            # Find existing sequence files
-            existing_sequence_files = SequenceHandler.find_sequence_files(sequence_path)
-            debug_log(logger, "info", f"Found {len(existing_sequence_files)} sequence files",
-                     f"SequenceHandler found {len(existing_sequence_files)} files for pattern: {sequence_path}")
-            
-            if not existing_sequence_files:
+            # Find existing sequence files, with their frame numbers read from
+            # the pattern rather than guessed from the digits in the name
+            frame_info = SequenceHandler.find_sequence_frames(sequence_path)
+            debug_log(logger, "info", f"Found {len(frame_info)} sequence files",
+                     f"SequenceHandler found {len(frame_info)} files for pattern: {sequence_path}")
+
+            if not frame_info:
                 logger.error(f"No sequence files found for pattern: {sequence_path}")
                 logger.error(f"Pattern path: {sequence_path}")
                 logger.error(f"Expected frame range: {start_frame} to {end_frame} step {frame_step}")
                 raise FileNotFoundError(f"No sequence frames found for pattern: {sequence_path}")
-            
-            # Extract frame numbers and select frames
-            frame_info = SequenceHandler.extract_frame_numbers(existing_sequence_files)
+
             selected_frames = SequenceHandler.select_sequence_frames(
                 frame_info, start_frame, end_frame, frame_step
             )
-            
+
             if not selected_frames:
                 logger.error(f"No frames selected from sequence")
-                logger.error(f"Available frames: {len(existing_sequence_files)}")
+                logger.error(f"Available frames: {len(frame_info)}")
                 logger.error(f"Frame range requested: {start_frame} to {end_frame} step {frame_step}")
                 if frame_info:
                     available_frame_numbers = [frame_num for frame_num, _ in frame_info]
