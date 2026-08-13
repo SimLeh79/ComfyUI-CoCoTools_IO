@@ -13,6 +13,7 @@ Every case carries the tag of the commit that is supposed to make it pass:
     [c] Saver output naming, versioning, tooltips
     [d] one preview per sequence instead of one per frame
     [e] one progress update per frame loaded and per file written
+    [f] the Auto frame range scan behind the button
 
 The matrix always prints every case, but only cases up to --upto count towards
 the exit code. Without that, the "before" runs of (a) and (b) would drown a real
@@ -36,7 +37,7 @@ import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = "cocotools_io_under_test"
-TAG_ORDER = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+TAG_ORDER = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
 
 FIXTURE_EXR = os.path.join(ROOT, "img", "cocotools_rhino.exr")
 
@@ -161,6 +162,19 @@ def path_utils():
         raise AssertionError(f"utils/path_utils.py is missing: {e}")
 
 
+def scan_frame_range():
+    """utils.frame_range only exists from commit (f) onwards."""
+    try:
+        return importlib.import_module(PKG + ".utils.frame_range").scan_frame_range
+    except ImportError as e:
+        raise AssertionError(f"utils/frame_range.py is missing: {e}")
+
+
+def scan(folder, name):
+    """Scan a fixture folder the way the route does."""
+    return scan_frame_range()(os.path.join(DIRS[folder], name))
+
+
 # --------------------------------------------------------------------------
 # Fixtures
 # --------------------------------------------------------------------------
@@ -187,6 +201,8 @@ def build_fixtures():
         "edge": ["seq_0001.exr", "seq_12345.exr", "seq_012345.exr"],
         # Frame 2 is missing: the loader fills the hole with a white frame.
         "gap": ["seq_0001.exr", "seq_0003.exr"],
+        # Three frames on 2s: a regular step, not two holes.
+        "ontwos": ["seq_0001.exr", "seq_0003.exr", "seq_0005.exr"],
         "PROJ2024": ["seq_0001.exr"],
         "brack[1]": ["seq_0001.exr", "seq_0002.exr"],
         "single": ["truc_01.002.exr"],
@@ -799,14 +815,148 @@ def _():
 
 
 # --------------------------------------------------------------------------
+# (f) The Auto frame range scan behind the button
+# --------------------------------------------------------------------------
+
+@case("f", "scan: a complete sequence reports its range and no gap")
+def _():
+    result = scan("base", "seq_####.exr")
+    assert result["ok"], result
+    assert (result["count"], result["first"], result["last"]) == (3, 1, 3), result
+    assert result["gaps"] == [], result["gaps"]
+    assert result["missing_count"] == 0, result
+
+
+@case("f", "scan: a hole is an interval, and the range still spans it")
+def _():
+    result = scan("gap", "seq_####.exr")
+    assert result["ok"], result
+    assert (result["count"], result["first"], result["last"]) == (2, 1, 3), result
+    assert result["gaps"] == [[2, 2]], result["gaps"]
+    assert result["missing_count"] == 1, result
+    # min/max, never the longest run: the button reports the plate it found and
+    # lets load_sequence fill the hole with the white frame it already makes.
+
+
+@case("f", "scan: a wide hole stays one interval, not 2345 numbers")
+def _():
+    result = scan("overflow", "seq_####.exr")
+    assert result["ok"], result
+    assert (result["first"], result["last"]) == (9999, 12345), result
+    assert result["gaps"] == [[10000, 12344]], (
+        f"a gap must be reported as a range; got {len(result['gaps'])} entries")
+    assert result["missing_count"] == 2345, result["missing_count"]
+    assert result["step_hint"] is None, (
+        "two frames always look regular; claiming a step of 2346 here would "
+        "turn a hole into a tidy sequence")
+
+
+@case("f", "scan: three frames on 2s are a regular step, not two holes")
+def _():
+    result = scan("ontwos", "seq_####.exr")
+    assert result["ok"], result
+    assert result["step_hint"] == 2, result
+    assert result["gaps"] == [], result["gaps"]
+    assert "regular step 2" in result["message"], result["message"]
+
+
+@case("f", "scan: ####, %04d, / and \\ all give the same answer")
+def _():
+    spellings = [
+        os.path.join(DIRS["base"], "seq_####.exr"),
+        os.path.join(DIRS["base"], "seq_%04d.exr"),
+        fwd(os.path.join(DIRS["base"], "seq_####.exr")),
+        fwd(os.path.join(DIRS["base"], "seq_%04d.exr")),
+    ]
+    answers = [scan_frame_range()(s) for s in spellings]
+    keys = ("ok", "count", "first", "last", "gaps")
+    reference = {k: answers[0][k] for k in keys}
+    for spelling, answer in zip(spellings, answers):
+        assert {k: answer[k] for k in keys} == reference, (spelling, answer)
+
+
+@case("f", "scan: the padding rejection of [b] shows through the scan")
+def _():
+    result = scan("edge", "seq_####.exr")
+    assert result["ok"], result
+    assert (result["count"], result["first"], result["last"]) == (2, 1, 12345), result
+
+
+@case("f", "scan: refused patterns come back as a message, not an exception")
+def _():
+    for bad in ("seq_%d.exr", "seq_%01d.exr"):
+        result = scan("base", bad)
+        assert not result["ok"], (bad, result)
+        assert "at least 2" in result["message"], (bad, result["message"])
+
+    result = scan("base", "shot_##_take_####.exr")
+    assert not result["ok"], result
+    assert "Ambiguous" in result["message"], result["message"]
+
+
+@case("f", "scan: a name with no pattern is refused, by name")
+def _():
+    result = scan("base", "seq_0001.exr")
+    assert not result["ok"], result
+    assert "No frame pattern" in result["message"], result["message"]
+    assert "seq_0001.exr" in result["message"], result["message"]
+
+
+@case("f", "scan: a missing folder is not an empty folder")
+def _():
+    result = scan_frame_range()(
+        os.path.join(TMP, "no_such_folder", "seq_####.exr"))
+    assert not result["ok"], result
+    assert "Folder not found" in result["message"], result["message"]
+
+    empty = fresh_write_dir("scan_empty")
+    result = scan_frame_range()(os.path.join(empty, "seq_####.exr"))
+    assert not result["ok"], result
+    assert "No file matches" in result["message"], result["message"]
+
+
+@case("f", "scan: never raises, whatever it is handed")
+def _():
+    # It answers an HTTP route: a traceback there is a 500 instead of a
+    # sentence telling the user what to retype.
+    hostile = [
+        None, "", "   ", 12345, os.sep, DIRS["base"],
+        os.path.join(DIRS["base"], "seq_%d.exr"),
+        os.path.join(DIRS["base"], "shot_##_take_####.exr"),
+        os.path.join(TMP, "no_such_folder", "seq_####.exr"),
+    ]
+    for value in hostile:
+        result = scan_frame_range()(value)
+        assert isinstance(result, dict), (value, result)
+        assert "ok" in result and "message" in result, (value, result)
+        assert isinstance(result["message"], str) and result["message"], (value, result)
+
+
+@case("f", "server_routes imports without ComfyUI and registers nothing")
+def _():
+    assert "server" not in sys.modules, \
+        "this check only means anything when ComfyUI is absent"
+    module = importlib.import_module(PKG + ".server_routes")
+    assert module.PromptServer is None, module.PromptServer
+    assert module.web is None, module.web
+    assert not hasattr(module, "cocotools_frame_range"), (
+        "the route must not be defined when there is no server to hang it on; "
+        "the guard has to cover the decorator, not only the import")
+    assert module.scan_frame_range is scan_frame_range(), \
+        "the route and the tests must exercise the same function"
+
+
+# --------------------------------------------------------------------------
 # Runner
 # --------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--upto", choices=sorted(TAG_ORDER), default="e",
-        help="highest commit tag that counts towards the exit code")
+        "--upto", choices=sorted(TAG_ORDER),
+        default=max(TAG_ORDER, key=TAG_ORDER.get),
+        help="highest commit tag that counts towards the exit code "
+             "(default: the last one, so a new stage counts the day it lands)")
     args = parser.parse_args()
     ceiling = TAG_ORDER[args.upto]
 

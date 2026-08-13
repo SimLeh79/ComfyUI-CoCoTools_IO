@@ -8,6 +8,10 @@ from .modules.load_exr_layer_by_name import LoadExrLayerByName, CryptomatteLayer
 from .modules.colorspace import ColorspaceNode
 from .modules.znormalize import ZNormalizeNode
 
+# Side-effect import: registers the HTTP routes. Guarded internally, so this
+# stays a no-op outside ComfyUI.
+from . import server_routes
+
 # Initialize node mappings
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
