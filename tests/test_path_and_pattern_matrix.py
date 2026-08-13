@@ -11,6 +11,7 @@ Every case carries the tag of the commit that is supposed to make it pass:
     [a] path separators
     [b] frame patterns, single run, numeric ordering
     [c] Saver output naming, versioning, tooltips
+    [d] one preview per sequence instead of one per frame
 
 The matrix always prints every case, but only cases up to --upto count towards
 the exit code. Without that, the "before" runs of (a) and (b) would drown a real
@@ -22,6 +23,7 @@ regression under the expected failures of the later stages.
 import argparse
 import importlib
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -32,7 +34,7 @@ import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = "cocotools_io_under_test"
-TAG_ORDER = {"a": 1, "b": 2, "c": 3}
+TAG_ORDER = {"a": 1, "b": 2, "c": 3, "d": 4}
 
 FIXTURE_EXR = os.path.join(ROOT, "img", "cocotools_rhino.exr")
 
@@ -626,13 +628,77 @@ def _():
 
 
 # --------------------------------------------------------------------------
+# (d) One preview per sequence, and a batch that does not move
+# --------------------------------------------------------------------------
+
+def previews_in_temp():
+    return sorted(f for f in os.listdir(TEMP_DIR) if f.startswith("coco_preview_"))
+
+
+@case("d", "load_sequence: return structure is the ComfyUI envelope")
+def _():
+    node = LoadExrSequence()
+    result = node.load_sequence(
+        os.path.join(DIRS["base"], "seq_%04d.exr"), 1, 3, 1, False)
+
+    assert isinstance(result, dict), f"expected the ui envelope, got {type(result)}"
+    assert sorted(result) == ["result", "ui"], sorted(result)
+    assert result["ui"]["images"], "the sequence must still preview one frame"
+
+    data = result["result"]
+    assert len(data) == 7, f"expected 7 outputs, got {len(data)}"
+
+    rgb, alpha = data[0], data[1]
+    assert rgb.dtype is torch.float32, rgb.dtype
+    assert alpha.dtype is torch.float32, alpha.dtype
+    assert rgb.dim() == 4 and rgb.shape[0] == 3 and rgb.shape[3] == 3, rgb.shape
+    assert alpha.dim() == 3 and alpha.shape[0] == 3, alpha.shape
+    assert alpha.shape[1:] == rgb.shape[1:3], (alpha.shape, rgb.shape)
+
+    assert isinstance(data[2], dict) and isinstance(data[3], dict), \
+        "cryptomatte and layers must stay dictionaries"
+
+    info = json.loads(data[6]).get("sequence_info")
+    assert info and info["total_frames"] == 3, info
+
+
+@case("d", "load_sequence: one preview for the whole batch, not one per frame")
+def _():
+    before = previews_in_temp()
+    node = LoadExrSequence()
+    node.load_sequence(os.path.join(DIRS["base"], "seq_%04d.exr"), 1, 3, 1, False)
+    written = [f for f in previews_in_temp() if f not in before]
+
+    assert len(written) == 1, (
+        f"a 3 frame sequence wrote {len(written)} previews; every frame passing "
+        f"through process_exr_data with its preview on costs about a third of "
+        f"the load: {written}")
+
+
+@case("d", "load_exr: the single image node still previews at full size")
+def _():
+    before = previews_in_temp()
+    result = LoadExr().load_image(FIXTURE_EXR)
+    written = [f for f in previews_in_temp() if f not in before]
+
+    assert isinstance(result, dict) and result["ui"]["images"], \
+        "Load EXR must keep returning a preview envelope"
+    assert len(written) == 1, written
+
+    with Image.open(os.path.join(TEMP_DIR, written[0])) as preview:
+        size = preview.size
+    assert size == (256, 144), \
+        f"the single image preview must stay unresized, got {size}"
+
+
+# --------------------------------------------------------------------------
 # Runner
 # --------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--upto", choices=sorted(TAG_ORDER), default="c",
+        "--upto", choices=sorted(TAG_ORDER), default="d",
         help="highest commit tag that counts towards the exit code")
     args = parser.parse_args()
     ceiling = TAG_ORDER[args.upto]

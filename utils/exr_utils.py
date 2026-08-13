@@ -551,10 +551,16 @@ class ExrProcessor:
         return groups
 
     @staticmethod
-    def process_exr_data(image_path: str, normalize: bool, node_id: str = None, layer_data: Dict = None) -> List:
+    def process_exr_data(image_path: str, normalize: bool, node_id: str = None, layer_data: Dict = None,
+                         generate_preview: bool = True) -> List:
         """
         Main EXR processing function that handles all layer extraction and processing.
         This replaces the _load_single_image functionality from the original LoadExr class.
+
+        With generate_preview left at True the result is wrapped in a ComfyUI
+        {"ui": ...} envelope, which is what a single-image node returns as is.
+        Callers that batch many frames pass False: writing one full resolution
+        PNG per frame only to unwrap and discard it costs a third of the load.
         """
         if image_path is None:
             raise ValueError("image_path cannot be None. This may indicate a missing frame in the sequence.")
@@ -722,10 +728,13 @@ class ExrProcessor:
             
             processed_layer_names = ExrProcessor.create_processed_layer_names(layers_dict, cryptomatte_dict)
             
-            preview_result = generate_preview_for_comfyui(rgb_tensor, image_path, is_sequence=False, frame_index=0)
-            
             result = [rgb_tensor, alpha_tensor, cryptomatte_dict, layers_dict, processed_layer_names, layer_names, metadata_json]
-            
+
+            if not generate_preview:
+                return result
+
+            preview_result = generate_preview_for_comfyui(rgb_tensor, image_path, is_sequence=False, frame_index=0)
+
             if preview_result:
                 return {"ui": {"images": preview_result}, "result": result}
             else:

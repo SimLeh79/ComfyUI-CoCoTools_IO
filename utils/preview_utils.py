@@ -18,9 +18,18 @@ logger = logging.getLogger(__name__)
 class PreviewGenerator:
     """Standardized preview generator for ComfyUI nodes"""
     
-    def __init__(self, max_preview_size: int = 1024, enable_full_size: bool = False):
+    def __init__(self, max_preview_size: int = 1024, enable_full_size: bool = False,
+                 compress_level: Optional[int] = None, optimize: Optional[bool] = None):
+        """
+        compress_level and optimize override the PNG settings this generator
+        would otherwise pick from enable_full_size. Left at None they change
+        nothing: each branch keeps the constants it has always used, so an
+        instance that does not ask for them is unaffected by one that does.
+        """
         self.max_preview_size = max_preview_size
         self.enable_full_size = enable_full_size
+        self.compress_level = compress_level
+        self.optimize = optimize
         self.temp_dir = None
         self._init_temp_dir()
     
@@ -84,10 +93,18 @@ class PreviewGenerator:
             # Save preview image with quality settings
             if self.enable_full_size:
                 # Use highest quality for full resolution previews - no compression limit
-                pil_image.save(preview_path, format='PNG', optimize=False, compress_level=0)
+                compress_level, optimize = 0, False
             else:
                 # Standard quality for thumbnails
-                pil_image.save(preview_path, format='PNG', optimize=True, compress_level=6)
+                compress_level, optimize = 6, True
+
+            # An instance may override either setting; None keeps the branch default
+            if self.compress_level is not None:
+                compress_level = self.compress_level
+            if self.optimize is not None:
+                optimize = self.optimize
+
+            pil_image.save(preview_path, format='PNG', optimize=optimize, compress_level=compress_level)
             
             # Create preview data structure for ComfyUI
             preview_data = [{
