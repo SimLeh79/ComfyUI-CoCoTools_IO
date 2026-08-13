@@ -12,6 +12,7 @@ Every case carries the tag of the commit that is supposed to make it pass:
     [b] frame patterns, single run, numeric ordering
     [c] Saver output naming, versioning, tooltips
     [d] one preview per sequence instead of one per frame
+    [e] one progress update per frame loaded and per file written
 
 The matrix always prints every case, but only cases up to --upto count towards
 the exit code. Without that, the "before" runs of (a) and (b) would drown a real
@@ -21,6 +22,7 @@ regression under the expected failures of the later stages.
 """
 
 import argparse
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -34,7 +36,7 @@ import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = "cocotools_io_under_test"
-TAG_ORDER = {"a": 1, "b": 2, "c": 3, "d": 4}
+TAG_ORDER = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
 
 FIXTURE_EXR = os.path.join(ROOT, "img", "cocotools_rhino.exr")
 
@@ -183,6 +185,8 @@ def build_fixtures():
         "overflow": ["seq_9999.exr", "seq_12345.exr"],
         # 012345 carries a non significant zero beyond the pattern width.
         "edge": ["seq_0001.exr", "seq_12345.exr", "seq_012345.exr"],
+        # Frame 2 is missing: the loader fills the hole with a white frame.
+        "gap": ["seq_0001.exr", "seq_0003.exr"],
         "PROJ2024": ["seq_0001.exr"],
         "brack[1]": ["seq_0001.exr", "seq_0002.exr"],
         "single": ["truc_01.002.exr"],
@@ -692,13 +696,116 @@ def _():
 
 
 # --------------------------------------------------------------------------
+# (e) One progress update per frame loaded and per file written
+# --------------------------------------------------------------------------
+
+def node_module(name):
+    return importlib.import_module(PKG + ".modules." + name)
+
+
+@contextlib.contextmanager
+def recorded_progress(module):
+    """Stand a counter in for ProgressBar and force the flag the module reads.
+
+    Outside ComfyUI the flag is false and the bar is never built, so the module
+    has to be pushed into the branch it would take under ComfyUI.
+    """
+    built = []
+
+    class Recorder:
+        def __init__(self, total, node_id=None):
+            self.total = total
+            self.updates = []
+            built.append(self)
+
+        def update(self, value):
+            self.updates.append(value)
+
+    previous = (module.ProgressBar, module.PROGRESS_BAR_ENABLED)
+    module.ProgressBar = Recorder
+    module.PROGRESS_BAR_ENABLED = True
+    try:
+        yield built
+    finally:
+        module.ProgressBar, module.PROGRESS_BAR_ENABLED = previous
+
+
+@case("e", "load_sequence: one progress update per frame")
+def _():
+    module = node_module("load_exr_sequence")
+    with recorded_progress(module) as built:
+        LoadExrSequence().load_sequence(
+            os.path.join(DIRS["base"], "seq_%04d.exr"), 1, 3, 1, False)
+
+    assert len(built) == 1, f"expected one progress bar, got {len(built)}"
+    assert built[0].total == 3, built[0].total
+    assert built[0].updates == [1, 1, 1], (
+        f"a 3 frame load reported {built[0].updates}; the loop leaves by three "
+        f"paths -- first frame, missing frame, normal or rescued -- and each "
+        f"must count its frame exactly once")
+
+
+@case("e", "load_sequence: a missing frame still counts once")
+def _():
+    module = node_module("load_exr_sequence")
+    with recorded_progress(module) as built:
+        result = LoadExrSequence().load_sequence(
+            os.path.join(DIRS["gap"], "seq_%04d.exr"), 1, 3, 1, False)
+
+    # Without this case the placeholder branch is never taken: a complete
+    # sequence exercises two of the three exits and leaves the third to rot.
+    assert built[0].updates == [1, 1, 1], (
+        f"frames 1 and 3 exist, frame 2 does not; the white placeholder still "
+        f"costs a batch entry and must be counted: {built[0].updates}")
+    assert result["result"][0].shape[0] == 3, result["result"][0].shape
+
+
+@case("e", "save_images: one progress update per file written")
+def _():
+    module = node_module("saver")
+    target = fresh_write_dir("progress_seq")
+    with recorded_progress(module) as built:
+        save(images=torch.rand(3, 8, 8, 3), file_path=target,
+             filename="bidule.####", file_type="exr",
+             save_mode="sequence", start_frame=1)
+
+    assert len(built) == 1, f"expected one progress bar, got {len(built)}"
+    assert built[0].total == 3, built[0].total
+    assert built[0].updates == [1, 1, 1], built[0].updates
+    assert len(names_in(target)) == 3, names_in(target)
+
+
+@case("e", "progress: a single frame or image builds no bar at all")
+def _():
+    module = node_module("saver")
+    target = fresh_write_dir("progress_single")
+    with recorded_progress(module) as built:
+        save(images=torch.rand(1, 8, 8, 3), file_path=target,
+             filename="bidule", file_type="exr")
+
+    assert built == [], f"a batch of one must not build a bar, got {len(built)}"
+
+
+@case("e", "progress: outside ComfyUI the fallback is a no-op")
+def _():
+    assert "comfy" not in sys.modules, \
+        "this check only means anything when ComfyUI is absent"
+    for name in ("load_exr_sequence", "saver"):
+        module = node_module(name)
+        assert module.PROGRESS_BAR_ENABLED is False, name
+        assert module.ProgressBar is None, (
+            f"{name}: the fallback must leave ProgressBar None, which is what "
+            f"every call site is guarded against")
+
+
+# --------------------------------------------------------------------------
 # Runner
 # --------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--upto", choices=sorted(TAG_ORDER), default="d",
+        "--upto", choices=sorted(TAG_ORDER), default="e",
         help="highest commit tag that counts towards the exit code")
     args = parser.parse_args()
     ceiling = TAG_ORDER[args.upto]

@@ -31,6 +31,16 @@ except ImportError:
     def normalize_frame_pattern(path):
         return path
 
+# comfy.utils only exists inside ComfyUI. Outside it -- the test matrix -- the
+# flag stays false, so the bar is never built and ProgressBar is never called.
+# The call sites are guarded either way: a one frame sequence gets no bar, the
+# same way ComfyUI-HQ-Image-Save skips it for a batch of one.
+try:
+    from comfy.utils import PROGRESS_BAR_ENABLED, ProgressBar
+except ImportError:
+    PROGRESS_BAR_ENABLED = False
+    ProgressBar = None
+
 
 # The sequence node previews one frame out of a whole batch, so it writes a
 # thumbnail rather than the full resolution PNG the single-image nodes use: on a
@@ -209,9 +219,19 @@ class LoadExrSequence:
                     logger.error(f"Available frame numbers: {sorted(available_frame_numbers)}")
                 raise ValueError(f"No frames selected from sequence for range {start_frame}-{end_frame} step {frame_step}")
             
-            debug_log(logger, "info", f"Selected {len(selected_frames)} frames for loading", 
+            debug_log(logger, "info", f"Selected {len(selected_frames)} frames for loading",
                      f"Loading {len(selected_frames)} frames from sequence")
-            
+
+            # One update per entry of selected_frames, whichever of the three
+            # paths below produces it. Built here rather than at module level:
+            # ProgressBar captures the hook in its constructor, so a bar made
+            # before ComfyUI installs the hook would never report anything.
+            total_frames = len(selected_frames)
+            if PROGRESS_BAR_ENABLED and total_frames > 1:
+                pbar = ProgressBar(total_frames)
+            else:
+                pbar = None
+
             # Find first valid frame to establish structure
             first_valid_frame = None
             first_frame_index = 0
@@ -232,6 +252,11 @@ class LoadExrSequence:
                 logger.error(f"Failed to load first frame: {first_valid_frame}")
                 logger.error(f"Error: {str(e)}")
                 raise
+
+            # Site 1 of 3: the first valid frame, loaded outside the loop and
+            # skipped inside it.
+            if pbar is not None:
+                pbar.update(1)
 
             # Initialize batch tensors with first frame
             batch_rgb_list = [first_frame_data[0]]
@@ -269,8 +294,14 @@ class LoadExrSequence:
                             if crypto_name in batch_cryptomatte_dict:
                                 white_crypto = torch.ones_like(crypto_tensor)
                                 batch_cryptomatte_dict[crypto_name].append(white_crypto)
+
+                        # Site 2 of 3: a missing frame still costs one batch
+                        # entry. The i == first_frame_index case gets nothing
+                        # here, site 1 already counted it.
+                        if pbar is not None:
+                            pbar.update(1)
                     continue
-                    
+
                 try:
                     frame_data = ExrProcessor.process_exr_data(
                         frame_path, normalize, node_id, layer_data, generate_preview=False)
@@ -313,7 +344,12 @@ class LoadExrSequence:
                         if crypto_name in batch_cryptomatte_dict:
                             white_crypto = torch.ones_like(crypto_tensor)
                             batch_cryptomatte_dict[crypto_name].append(white_crypto)
-            
+
+                # Site 3 of 3: outside the try, so a frame that loaded and a
+                # frame that failed into a placeholder both count once.
+                if pbar is not None:
+                    pbar.update(1)
+
             # Stack tensors into batches
             final_rgb = torch.cat(batch_rgb_list, dim=0)
             final_alpha = torch.cat(batch_alpha_list, dim=0)

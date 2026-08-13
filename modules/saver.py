@@ -51,6 +51,17 @@ except ImportError:
     def normalize_frame_pattern(path):
         return path
 
+# comfy.utils only exists inside ComfyUI. Outside it -- the test matrix -- the
+# flag stays false, so the bar is never built and ProgressBar is never called.
+# Duplicated from load_exr_sequence rather than shared through a utils module:
+# a helper of our own would need its own ImportError fallback in every caller,
+# which is the same fallback twice over for no gain.
+try:
+    from comfy.utils import PROGRESS_BAR_ENABLED, ProgressBar
+except ImportError:
+    PROGRESS_BAR_ENABLED = False
+    ProgressBar = None
+
 
 class SaverNode:
     """Optimized image saver node with consistent bit depth handling"""
@@ -409,6 +420,15 @@ class SaverNode:
             version_suffix = self.resolve_version_suffix(
                 target_dir, name_for, use_versioning)
 
+            # One update per file written. Built here rather than at module
+            # level: ProgressBar captures the hook in its constructor, so a bar
+            # made before ComfyUI installs the hook would never report anything.
+            total_images = len(images)
+            if PROGRESS_BAR_ENABLED and total_images > 1:
+                pbar = ProgressBar(total_images)
+            else:
+                pbar = None
+
             # Track saved files for preview
             saved_files = []
 
@@ -437,7 +457,10 @@ class SaverNode:
                     "bitDepth": bit_depth,
                     "index": i
                 })
-            
+
+                if pbar is not None:
+                    pbar.update(1)
+
             # Generate full resolution preview for saved images
             preview_data = generate_preview_for_comfyui(
                 images, 
